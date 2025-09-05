@@ -1,0 +1,255 @@
+<!-- public/index.html -->
+<!DOCTYPE html>
+<html>
+<head>
+  <title>Chat & Video Room</title>
+  <style>
+    /* Basic styling: video grid and chat box */
+    #videos { display: flex; flex-wrap: wrap; }
+    video { width: 300px; margin: 5px; background: black; }
+    #chat { border: 1px solid #ccc; padding: 5px; }
+    #messages { height: 150px; overflow-y: scroll; border-bottom: 1px solid #ccc; }
+  </style>
+  <style>
+  body {
+    font-family: "Segoe UI", Tahoma, Geneva, Verdana, sans-serif;
+    background: linear-gradient(135deg, #141e30, #243b55);
+    color: #fff;
+    margin: 0;
+    padding: 0;
+    height: 100vh;
+    display: flex;
+    flex-direction: column;
+  }
+
+  h1 {
+    text-align: center;
+    padding: 15px;
+    margin: 0;
+    background: rgba(0, 0, 0, 0.4);
+    font-size: 24px;
+    letter-spacing: 1px;
+    box-shadow: 0 2px 8px rgba(0,0,0,0.5);
+  }
+
+  #videos {
+    flex: 1;
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+    gap: 12px;
+    padding: 15px;
+    overflow-y: auto;
+  }
+
+  video {
+    width: 100%;
+    border-radius: 12px;
+    background: black;
+    box-shadow: 0 4px 10px rgba(0,0,0,0.6);
+    object-fit: cover;
+  }
+
+  #chat {
+    background: rgba(0, 0, 0, 0.6);
+    border-top: 1px solid rgba(255, 255, 255, 0.2);
+    padding: 10px;
+    display: flex;
+    flex-direction: column;
+    max-height: 250px;
+  }
+
+  #messages {
+    flex: 1;
+    overflow-y: auto;
+    padding: 10px;
+    margin-bottom: 8px;
+    background: rgba(255, 255, 255, 0.05);
+    border-radius: 8px;
+    font-size: 14px;
+  }
+
+  #messages div {
+    margin-bottom: 6px;
+    padding: 6px 10px;
+    border-radius: 6px;
+  }
+
+  #messages div:nth-child(odd) {
+    background: rgba(0, 123, 255, 0.3);
+    align-self: flex-start;
+  }
+
+  #messages div:nth-child(even) {
+    background: rgba(40, 167, 69, 0.3);
+    align-self: flex-end;
+  }
+
+  #chatInput {
+    padding: 8px;
+    border-radius: 6px;
+    border: none;
+    outline: none;
+    flex: 1;
+    margin-right: 8px;
+    font-size: 14px;
+  }
+
+  #sendBtn {
+    background: #007bff;
+    border: none;
+    padding: 8px 14px;
+    border-radius: 6px;
+    color: white;
+    font-weight: bold;
+    cursor: pointer;
+    transition: background 0.2s ease;
+  }
+
+  #sendBtn:hover {
+    background: #0056b3;
+  }
+
+  /* Scrollbar styling */
+  #messages::-webkit-scrollbar {
+    width: 6px;
+  }
+  #messages::-webkit-scrollbar-thumb {
+    background: rgba(255, 255, 255, 0.4);
+    border-radius: 4px;
+  }
+</style>
+
+</head>
+<body>
+    
+  <h1>Chat and Video Room</h1>
+  <div id="videos">
+    <video id="localVideo" autoplay muted></video>
+    <!-- Remote videos will be added here -->
+  </div>
+  <div id="chat">
+    <div id="messages"></div>
+    <input id="chatInput" type="text" placeholder="Type a message..."/>
+    <button id="sendBtn">Send</button>
+  </div>
+  <script src="/socket.io/socket.io.js"></script>
+  <script>
+    const socket = io();
+    const localVideo = document.getElementById('localVideo');
+    const videosDiv = document.getElementById('videos');
+    const messagesDiv = document.getElementById('messages');
+    let localStream;
+    const peers = {}; // map socketId -> RTCPeerConnection
+
+    // STUN servers for ICE
+    const config = { iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] };
+
+    // 1. Get user media (camera/microphone)
+    navigator.mediaDevices.getUserMedia({ video: true, audio: true })
+      .then(stream => {
+        localStream = stream;
+        localVideo.srcObject = stream;  // show local video
+        socket.emit('join-room');       // notify server we joined
+      }).catch(e => alert('Camera/microphone error: ' + e));
+
+    // 2. Handle events from server
+    socket.on('user-connected', userId => {
+      // A new peer joined; start WebRTC offer
+      console.log('New user connected:', userId);
+      createOffer(userId);
+    });
+
+    socket.on('signal', async (data) => {
+      const { from: userId, type, payload } = data;
+      let pc = peers[userId];
+      if (!pc) {
+        // First time hearing from this peer: set up connection
+        pc = new RTCPeerConnection(config);
+        peers[userId] = pc;
+        setupPeerEvents(pc, userId);
+        // Add our tracks to the connection
+        localStream.getTracks().forEach(track => pc.addTrack(track, localStream));
+      }
+      try {
+        if (type === 'offer') {
+          await pc.setRemoteDescription(new RTCSessionDescription(payload));
+          const answer = await pc.createAnswer();
+          await pc.setLocalDescription(answer);
+          socket.emit('signal', { type: 'answer', target: userId, payload: pc.localDescription });
+        } else if (type === 'answer') {
+          await pc.setRemoteDescription(new RTCSessionDescription(payload));
+        } else if (type === 'ice-candidate' && payload) {
+          await pc.addIceCandidate(new RTCIceCandidate(payload));
+        }
+      } catch(e) {
+        console.error('Error handling signal', e);
+      }
+    });
+
+    socket.on('user-disconnected', userId => {
+      console.log('User disconnected:', userId);
+      if (peers[userId]) {
+        peers[userId].close();
+        delete peers[userId];
+        // Remove that peer's video element
+        const vid = document.getElementById('video_' + userId);
+        if (vid) vid.remove();
+      }
+    });
+
+    // 3. Chat message handling
+    document.getElementById('sendBtn').onclick = () => {
+      const text = document.getElementById('chatInput').value;
+      if (text) {
+        appendMessage('Me: ' + text);
+        socket.emit('chat-message', text);
+        document.getElementById('chatInput').value = '';
+      }
+    };
+    socket.on('chat-message', msg => {
+      appendMessage('Peer: ' + msg);
+    });
+    function appendMessage(msg) {
+      const div = document.createElement('div');
+      div.textContent = msg;
+      messagesDiv.append(div);
+      messagesDiv.scrollTop = messagesDiv.scrollHeight;
+    }
+
+    // 4. WebRTC helper functions
+    function setupPeerEvents(pc, userId) {
+      // When our ICE candidate is found, send to peer
+      pc.onicecandidate = event => {
+        if (event.candidate) {
+          socket.emit('signal', { type: 'ice-candidate', target: userId, payload: event.candidate });
+        }
+      };
+      // When a remote track is received, show it in a new video element
+      pc.ontrack = event => {
+        let remoteVideo = document.getElementById('video_' + userId);
+        if (!remoteVideo) {
+          remoteVideo = document.createElement('video');
+          remoteVideo.id = 'video_' + userId;
+          remoteVideo.autoplay = true;
+          videosDiv.append(remoteVideo);
+        }
+        remoteVideo.srcObject = event.streams[0];
+      };
+    }
+
+    async function createOffer(userId) {
+      // Create a new RTCPeerConnection and send an offer to new user
+      const pc = new RTCPeerConnection(config);
+      peers[userId] = pc;
+      setupPeerEvents(pc, userId);
+      // Add local stream tracks to connection (audio+video)
+      localStream.getTracks().forEach(track => pc.addTrack(track, localStream));
+      // Create offer SDP
+      const offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+      // Send the SDP offer to the peer
+      socket.emit('signal', { type: 'offer', target: userId, payload: pc.localDescription });
+    }
+  </script>
+</body>
+</html>
